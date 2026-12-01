@@ -38,6 +38,9 @@
   <!-- Chart.js -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 
+  <!-- SheetJS for Excel (.xlsx) Export -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+
   <style>
     body {
       background-color: #101214;
@@ -172,6 +175,14 @@
       const [rangeFrom, setRangeFrom] = useState('');
       const [rangeTo, setRangeTo] = useState('');
       const [rangeError, setRangeError] = useState('');
+
+      // Export Modal state (CSV / Excel download by date range)
+      const [showExportModal, setShowExportModal] = useState(false);
+      const [exportFrom, setExportFrom] = useState('');
+      const [exportTo, setExportTo] = useState('');
+      const [exportType, setExportType] = useState('EXPENSES'); // 'EXPENSES' | 'ALL' | 'DEPOSITS'
+      const [exportError, setExportError] = useState('');
+
       const barChartRef = useRef(null);
       const barChartInstance = useRef(null);
       const [otherCategoriesList, setOtherCategoriesList] = useState([]);
@@ -348,6 +359,167 @@
         setRangeModal(null);
       };
 
+      /* ─── Export (Excel / CSV) Handlers ─── */
+      const openExportModal = () => {
+        const today = new Date();
+        if (selectedDateRange) {
+          setExportFrom(toInputDate(selectedDateRange.start));
+          setExportTo(toInputDate(selectedDateRange.end));
+        } else if (selectedDateFilter) {
+          setExportFrom(toInputDate(selectedDateFilter));
+          setExportTo(toInputDate(selectedDateFilter));
+        } else {
+          setExportFrom(toInputDate(getStartOfMonth(today)));
+          setExportTo(toInputDate(today));
+        }
+        setExportType('EXPENSES');
+        setExportError('');
+        setShowExportModal(true);
+      };
+
+      const applyExportPreset = (mode) => {
+        const today = new Date();
+        setExportError('');
+        if (mode === 'WEEK') {
+          setExportFrom(toInputDate(getStartOfWeek(today)));
+          setExportTo(toInputDate(today));
+        } else if (mode === 'MONTH') {
+          setExportFrom(toInputDate(getStartOfMonth(today)));
+          setExportTo(toInputDate(today));
+        } else if (mode === '30D') {
+          const from = new Date();
+          from.setDate(from.getDate() - 29);
+          setExportFrom(toInputDate(from));
+          setExportTo(toInputDate(today));
+        } else if (mode === '90D') {
+          const from = new Date();
+          from.setDate(from.getDate() - 89);
+          setExportFrom(toInputDate(from));
+          setExportTo(toInputDate(today));
+        } else if (mode === 'ALL') {
+          if (transactions.length > 0) {
+            const oldest = transactions.reduce(
+              (min, t) => (new Date(t.created_at) < min ? new Date(t.created_at) : min),
+              new Date(transactions[0].created_at)
+            );
+            setExportFrom(toInputDate(oldest));
+          } else {
+            setExportFrom(toInputDate(getStartOfMonth(today)));
+          }
+          setExportTo(toInputDate(today));
+        }
+      };
+
+      const getExportRows = () => {
+        if (!exportFrom || !exportTo) return { error: 'Please select both From and To dates.', rows: [] };
+        const start = parseInputDate(exportFrom, false);
+        const end = parseInputDate(exportTo, true);
+        if (start > end) return { error: '"From" date must be on or before "To" date.', rows: [] };
+
+        const filtered = transactions
+          .filter((t) => {
+            if (exportType === 'EXPENSES' && t.type !== 'EXPENSE') return false;
+            if (exportType === 'DEPOSITS' && t.type !== 'DEPOSIT') return false;
+            const d = new Date(t.created_at);
+            return d >= start && d <= end;
+          })
+          .sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+
+        return { error: null, rows: filtered };
+      };
+
+      const buildFormattedExportData = (rows) => {
+        return rows.map((t) => {
+          const dt = new Date(t.created_at);
+          const rawNote = t.note || (t.type === 'EXPENSE' ? 'Expense' : 'Deposit');
+          const refMatch = rawNote.match(/\(Ref:\s*([^)]+)\)/i);
+          const cleanNote = rawNote.replace(/\s*\((?:Ref:\s*)?[^)]*\)\s*$/i, '').trim() || rawNote;
+
+          return {
+            Date: dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
+            Time: dt.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true }),
+            Type: t.type === 'EXPENSE' ? 'Expense' : 'Deposit',
+            Category: t.type === 'EXPENSE' ? (t.category || 'General') : 'Income',
+            'Merchant / Note': cleanNote,
+            'Reference ID': refMatch ? refMatch[1].trim() : '',
+            'Amount (INR)': Number(t.amount) || 0,
+          };
+        });
+      };
+
+      const handleDownloadExport = (format) => {
+        const { error, rows } = getExportRows();
+        if (error) {
+          setExportError(error);
+          return;
+        }
+        if (rows.length === 0) {
+          setExportError('No transactions found in the selected date range.');
+          return;
+        }
+
+        const formatted = buildFormattedExportData(rows);
+        const safeUser = (activeUser?.name || 'Journal').replace(/[^a-z0-9]/gi, '_');
+        const tag = exportType.toLowerCase();
+        const filenameBase = `${safeUser}_${tag}_${exportFrom}_to_${exportTo}`;
+
+        if (format === 'CSV') {
+          const headers = Object.keys(formatted[0]);
+          const escapeCsv = (val) => {
+            const str = String(val ?? '');
+            return /[",\n\r]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
+          };
+          const csvLines = [
+            headers.join(','),
+            ...formatted.map((row) => headers.map((h) => escapeCsv(row[h])).join(',')),
+          ];
+          const blob = new Blob(['\uFEFF' + csvLines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+          const url = URL.createObjectURL(blob);
+          const link = document.createElement('a');
+          link.href = url;
+          link.download = `${filenameBase}.csv`;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          URL.revokeObjectURL(url);
+        } else {
+          if (!window.XLSX) {
+            setExportError('Excel library is still loading. Try CSV or retry in a moment.');
+            return;
+          }
+          const totalAmount = formatted.reduce((sum, r) => sum + (Number(r['Amount (INR)']) || 0), 0);
+          const sheetRows = [
+            ...formatted,
+            {
+              Date: '',
+              Time: '',
+              Type: '',
+              Category: '',
+              'Merchant / Note': 'TOTAL',
+              'Reference ID': `${formatted.length} entries`,
+              'Amount (INR)': totalAmount,
+            },
+          ];
+
+          const ws = window.XLSX.utils.json_to_sheet(sheetRows);
+          ws['!cols'] = [
+            { wch: 14 }, // Date
+            { wch: 11 }, // Time
+            { wch: 10 }, // Type
+            { wch: 24 }, // Category
+            { wch: 32 }, // Merchant / Note
+            { wch: 18 }, // Reference ID
+            { wch: 15 }, // Amount
+          ];
+
+          const wb = window.XLSX.utils.book_new();
+          window.XLSX.utils.book_append_sheet(wb, ws, 'Transactions');
+          window.XLSX.writeFile(wb, `${filenameBase}.xlsx`);
+        }
+
+        setShowExportModal(false);
+      };
+
       const getBarPeriod = () => {
         const now = new Date();
         const endOfToday = new Date(now);
@@ -519,9 +691,6 @@
         const deposits = (depRes.data || []).map(item => ({ ...item, type: 'DEPOSIT' }));
 
         const combined = [...expenses, ...deposits].sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
-        // Only update state if the data actually changed. Returning `prev` keeps the
-        // same array reference, so React skips re-rendering and the charts are NOT
-        // destroyed/recreated (which was resetting hover tooltips every poll).
         setTransactions(prev =>
           JSON.stringify(prev) === JSON.stringify(combined) ? prev : combined
         );
@@ -750,9 +919,6 @@
             }
           });
 
-        // Fallback refresh keeps the dashboard synchronized even when Supabase
-        // Realtime is disabled for a table or temporarily loses its WebSocket.
-        // It is a safety net; normal updates arrive instantly through Realtime.
         const fallbackPoll = window.setInterval(() => {
           if (isMounted) fetchData();
         }, 15000);
@@ -1138,7 +1304,6 @@
               if (!activeElements || activeElements.length === 0) return;
               const clicked = labels[activeElements[0].index];
               if (!clicked) return;
-              // Load the Journal stream for this bar (Others = every category inside it)
               setBarStream({
                 categories: clicked === 'Others' ? othersCats : [clicked],
                 label: clicked,
@@ -1364,6 +1529,8 @@
       const groupedTransactions = groupTransactionsByDate(paginatedTransactions);
       const isBalanceMasked = hideBalanceSetting && !isBalanceRevealed;
       const maxTrendSpend = Math.max(...trendDaysData.map(d => d.spend), 1);
+      const exportPreview = showExportModal ? getExportRows() : { error: null, rows: [] };
+      const exportPreviewTotal = exportPreview.rows.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
 
       return (
         <div className="max-w-2xl mx-auto px-4 sm:px-6 py-6 md:py-12 pb-28">
@@ -1384,6 +1551,15 @@
               </div>
               
               <div className="flex items-center gap-2">
+                <button
+                  onClick={openExportModal}
+                  className="px-2.5 py-1.5 text-secondaryText hover:text-primaryText bg-surface border border-borderMuted/80 rounded-lg text-xs flex items-center gap-1.5 transition-colors"
+                  title="Export Excel or CSV"
+                >
+                  <span>📥</span>
+                  <span className="hidden sm:inline text-[11px] font-medium">Export</span>
+                </button>
+
                 <button
                   onClick={() => setShowCatModal(true)}
                   className="px-2.5 py-1.5 text-secondaryText hover:text-primaryText bg-surface border border-borderMuted/80 rounded-lg text-xs flex items-center gap-1.5 transition-colors"
@@ -1873,6 +2049,118 @@
               </div>
             )}
           </section>
+
+          {/* Export Transactions Modal (CSV / Excel) */}
+          {showExportModal && (
+            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+              <div className="bg-surface border border-borderMuted p-6 rounded-lg w-full max-w-sm shadow-2xl">
+                <div className="flex justify-between items-center mb-1">
+                  <h3 className="text-sm font-medium text-primaryText">Export Journal Data</h3>
+                  <button onClick={() => setShowExportModal(false)} className="text-secondaryText hover:text-primaryText text-xs">✕</button>
+                </div>
+                <p className="text-[11px] text-secondaryText mb-4">Download transactions for a custom date range.</p>
+
+                {/* Quick Range Presets */}
+                <div className="flex flex-wrap gap-1.5 mb-4 text-[10px]">
+                  {[
+                    ['WEEK', 'This Week'],
+                    ['MONTH', 'This Month'],
+                    ['30D', 'Last 30d'],
+                    ['90D', 'Last 90d'],
+                    ['ALL', 'All Time'],
+                  ].map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => applyExportPreset(key)}
+                      className="px-2 py-1 rounded border border-borderMuted bg-appBg text-secondaryText hover:text-primaryText transition-colors"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Date Inputs */}
+                <div className="grid grid-cols-2 gap-3 mb-4">
+                  <label className="text-[11px] text-secondaryText flex flex-col gap-1">
+                    From
+                    <input
+                      type="date"
+                      value={exportFrom}
+                      onChange={(e) => { setExportFrom(e.target.value); setExportError(''); }}
+                      style={{ colorScheme: 'dark' }}
+                      className="bg-appBg border border-borderMuted rounded px-2 py-1.5 text-xs text-primaryText focus:outline-none focus:border-sage"
+                    />
+                  </label>
+                  <label className="text-[11px] text-secondaryText flex flex-col gap-1">
+                    To
+                    <input
+                      type="date"
+                      value={exportTo}
+                      onChange={(e) => { setExportTo(e.target.value); setExportError(''); }}
+                      style={{ colorScheme: 'dark' }}
+                      className="bg-appBg border border-borderMuted rounded px-2 py-1.5 text-xs text-primaryText focus:outline-none focus:border-sage"
+                    />
+                  </label>
+                </div>
+
+                {/* Type Filter */}
+                <div className="mb-4">
+                  <span className="block text-[11px] text-secondaryText mb-1.5">Include</span>
+                  <div className="grid grid-cols-3 gap-1.5 p-1 bg-appBg rounded-md border border-borderMuted text-[11px]">
+                    {[
+                      ['EXPENSES', 'Expenses'],
+                      ['ALL', 'All'],
+                      ['DEPOSITS', 'Deposits'],
+                    ].map(([val, label]) => (
+                      <button
+                        key={val}
+                        type="button"
+                        onClick={() => { setExportType(val); setExportError(''); }}
+                        className={`py-1 rounded font-medium transition-colors ${
+                          exportType === val ? 'bg-surface text-primaryText' : 'text-secondaryText hover:text-primaryText'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Live Summary Preview */}
+                {!exportPreview.error && (
+                  <div className="mb-4 p-2.5 rounded-md bg-appBg/70 border border-borderMuted/70 flex items-center justify-between text-[11px]">
+                    <span className="text-secondaryText">
+                      <strong className="text-primaryText">{exportPreview.rows.length}</strong> {exportPreview.rows.length === 1 ? 'entry' : 'entries'} selected
+                    </span>
+                    <span className="font-medium text-primaryText">
+                      ₹{exportPreviewTotal.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                )}
+
+                {exportError && <p className="text-[11px] text-expenseColor mb-3">{exportError}</p>}
+
+                {/* Download Buttons */}
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadExport('CSV')}
+                    className="py-2 rounded-md border border-borderMuted bg-appBg text-primaryText text-xs font-medium hover:border-secondaryText transition-colors"
+                  >
+                    Download CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadExport('XLSX')}
+                    className="py-2 rounded-md bg-sage text-appBg text-xs font-medium hover:opacity-90 transition-opacity"
+                  >
+                    Download Excel
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Manage Categories Modal */}
           {showCatModal && (
