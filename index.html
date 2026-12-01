@@ -3,8 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#101214">
   <title>Financial Journal</title>
-  
+
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
@@ -60,16 +63,19 @@
 
     const SUPABASE_URL = "https://jzawibejjqkvkbshxekf.supabase.co";
     const SUPABASE_ANON_KEY = "sb_publishable_7jW23phEPFm60I7rJvKudg_YmDElTi3";
+    // Optional: set your deployed Edge Function slug (e.g. "hdfc-sync") to trigger email sync from the Sync button
+    const EDGE_FUNCTION_NAME = "";
+
     const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
     const DEFAULT_CATEGORIES = [
-      "General", 
+      "General",
       "Rent",
-      "Food & Dining", 
-      "Shopping / Local Merchant", 
-      "Transport", 
-      "Groceries / Local Store", 
-      "Self Transfer", 
+      "Food & Dining",
+      "Shopping / Local Merchant",
+      "Transport",
+      "Groceries / Local Store",
+      "Self Transfer",
       "Utilities",
       "Entertainment",
       "Person-to-Person Transfer",
@@ -112,7 +118,18 @@
       if (!amt || amt === 0) return '₹0';
       if (amt >= 100000) return `₹${(amt / 100000).toFixed(1)}L`;
       if (amt >= 1000) return `₹${(amt / 1000).toFixed(1)}k`;
-      return `₹${amt}`;
+      return `₹${Math.round(amt)}`;
+    };
+
+    const extractParty = (note) => {
+      if (!note) return '';
+      return note.replace(/\s*\((?:Ref:\s*)?[^)]*\)\s*$/i, '').trim() || note.trim();
+    };
+
+    const toDateTimeLocalValue = (isoOrDate = new Date()) => {
+      const d = new Date(isoOrDate);
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
     };
 
     const getStartOfWeek = (d = new Date()) => {
@@ -144,15 +161,19 @@
       const [transactions, setTransactions] = useState([]);
       const [liveNotification, setLiveNotification] = useState(null);
       const [realtimeStatus, setRealtimeStatus] = useState('CONNECTING');
+      const [isSyncing, setIsSyncing] = useState(false);
+
       const [filter, setFilter] = useState('ALL');
+      const [searchQuery, setSearchQuery] = useState('');
       const [selectedDateFilter, setSelectedDateFilter] = useState(null);
       const [selectedDateRange, setSelectedDateRange] = useState(null);
       const [selectedCategoryFilter, setSelectedCategoryFilter] = useState(null);
 
       const [chartTimeframe, setChartTimeframe] = useState('MONTH');
       const [summaryTimeframe, setSummaryTimeframe] = useState('WEEK');
+      const [excludeSelfTransfers, setExcludeSelfTransfers] = useState(true);
       const [trendMode, setTrendMode] = useState('DAYS');
-      
+
       const [categories, setCategories] = useState([]);
       const [showCatModal, setShowCatModal] = useState(false);
       const [newCatInput, setNewCatInput] = useState('');
@@ -162,25 +183,22 @@
 
       const [excludedPieCategories, setExcludedPieCategories] = useState([]);
 
-      // Top-5 bar chart state (exclusions are remembered per user, like the line chart)
       const [excludedBarCategories, setExcludedBarCategories] = useState([]);
       const [showBarFilterModal, setShowBarFilterModal] = useState(false);
       const [barTimeframe, setBarTimeframe] = useState('MONTH');
       const [barEmpty, setBarEmpty] = useState(false);
-      const [barDateRange, setBarDateRange] = useState(null);   // custom range for the bar chart
-      const [barStream, setBarStream] = useState(null);         // journal stream loaded from a bar click
+      const [barDateRange, setBarDateRange] = useState(null);
+      const [barStream, setBarStream] = useState(null);
 
-      // Date range picker (shared by the pie and bar charts)
-      const [rangeModal, setRangeModal] = useState(null);       // 'PIE' | 'BAR' | null
+      const [rangeModal, setRangeModal] = useState(null);
       const [rangeFrom, setRangeFrom] = useState('');
       const [rangeTo, setRangeTo] = useState('');
       const [rangeError, setRangeError] = useState('');
 
-      // Export Modal state (CSV / Excel download by date range)
       const [showExportModal, setShowExportModal] = useState(false);
       const [exportFrom, setExportFrom] = useState('');
       const [exportTo, setExportTo] = useState('');
-      const [exportType, setExportType] = useState('EXPENSES'); // 'EXPENSES' | 'ALL' | 'DEPOSITS'
+      const [exportType, setExportType] = useState('EXPENSES');
       const [exportError, setExportError] = useState('');
 
       const barChartRef = useRef(null);
@@ -189,7 +207,7 @@
 
       const [showCalendarModal, setShowCalendarModal] = useState(false);
       const [calViewDate, setCalViewDate] = useState(new Date());
-      
+
       const [hideBalanceSetting, setHideBalanceSetting] = useState(true);
       const [isBalanceRevealed, setIsBalanceRevealed] = useState(false);
       const [showPinRevealModal, setShowPinRevealModal] = useState(false);
@@ -200,32 +218,63 @@
       const [visibleTxCount, setVisibleTxCount] = useState(INITIAL_VISIBLE_COUNT);
 
       const [showComposer, setShowComposer] = useState(false);
-      const [expandedTxId, setExpandedTxId] = useState(null);
-      
+      const [editingTx, setEditingTx] = useState(null);
+      const [expandedTxKey, setExpandedTxKey] = useState(null);
+
       const [manualAmount, setManualAmount] = useState('');
       const [manualNote, setManualNote] = useState('');
       const [manualCategory, setManualCategory] = useState('General');
       const [manualType, setManualType] = useState('EXPENSE');
+      const [manualDate, setManualDate] = useState(toDateTimeLocalValue());
+
+      const [bulkPrompt, setBulkPrompt] = useState(null);
 
       const chartRef = useRef(null);
       const chartInstance = useRef(null);
-
       const trendChartRef = useRef(null);
       const trendChartInstance = useRef(null);
-
       const [trendDaysData, setTrendDaysData] = useState([]);
+
+      const showToast = (msg, duration = 4000) => {
+        setLiveNotification(msg);
+        window.clearTimeout(window.__journalLiveNotificationTimer);
+        window.__journalLiveNotificationTimer = window.setTimeout(
+          () => setLiveNotification(null),
+          duration
+        );
+      };
+
+      const verifyPin = async (userObj, rawPin) => {
+        const cleanPin = String(rawPin).trim();
+        const { data, error } = await supabase.rpc('verify_user_pin', {
+          p_user_id: String(userObj.user_id),
+          p_pin: cleanPin
+        });
+        if (!error) return Boolean(data);
+        const fallbackPin = userObj.pin ? String(userObj.pin).trim() : '1234';
+        return cleanPin === fallbackPin;
+      };
 
       useEffect(() => {
         const initSession = async () => {
           setIsLoading(true);
-          const { data, error } = await supabase.from('user_configs').select('*');
-          if (!error && data) {
-            setUsers(data);
-            const storedUserId = localStorage.getItem('journal_logged_user_id');
-            if (storedUserId) {
-              const matched = data.find(u => String(u.user_id) === String(storedUserId));
-              if (matched) setActiveUser(matched);
-            }
+          let loadedUsers = [];
+
+          const { data: rpcUsers, error: rpcErr } = await supabase.rpc('get_login_profiles');
+          if (!rpcErr && rpcUsers) {
+            loadedUsers = rpcUsers;
+          } else {
+            const { data, error } = await supabase
+              .from('user_configs')
+              .select('user_id, name, pin');
+            if (!error && data) loadedUsers = data;
+          }
+
+          setUsers(loadedUsers);
+          const storedUserId = localStorage.getItem('journal_logged_user_id');
+          if (storedUserId) {
+            const matched = loadedUsers.find(u => String(u.user_id) === String(storedUserId));
+            if (matched) setActiveUser(matched);
           }
           setIsLoading(false);
         };
@@ -241,25 +290,20 @@
           setHideBalanceSetting(isHidden);
           setIsBalanceRevealed(!isHidden || isSessionRevealed);
 
+          const savedExclSelf = localStorage.getItem(`journal_excl_self_${activeUser.user_id}`);
+          setExcludeSelfTransfers(savedExclSelf !== null ? savedExclSelf === 'true' : true);
+
           const savedTrendExclusions = localStorage.getItem(`journal_excluded_trend_cats_${activeUser.user_id}`);
-          if (savedTrendExclusions) {
-            try {
-              setExcludedTrendCategories(JSON.parse(savedTrendExclusions));
-            } catch (e) {
-              setExcludedTrendCategories([]);
-            }
-          } else {
+          try {
+            setExcludedTrendCategories(savedTrendExclusions ? JSON.parse(savedTrendExclusions) : []);
+          } catch {
             setExcludedTrendCategories([]);
           }
 
           const savedBarExclusions = localStorage.getItem(`journal_excluded_bar_cats_${activeUser.user_id}`);
-          if (savedBarExclusions) {
-            try {
-              setExcludedBarCategories(JSON.parse(savedBarExclusions));
-            } catch (e) {
-              setExcludedBarCategories([]);
-            }
-          } else {
+          try {
+            setExcludedBarCategories(savedBarExclusions ? JSON.parse(savedBarExclusions) : []);
+          } catch {
             setExcludedBarCategories([]);
           }
 
@@ -270,7 +314,7 @@
 
       useEffect(() => {
         setVisibleTxCount(INITIAL_VISIBLE_COUNT);
-      }, [filter, selectedDateFilter, selectedDateRange, selectedCategoryFilter, barStream]);
+      }, [filter, searchQuery, selectedDateFilter, selectedDateRange, selectedCategoryFilter, barStream]);
 
       const fetchCategories = async () => {
         if (!activeUser) return;
@@ -297,6 +341,16 @@
           const next = typeof valOrFn === 'function' ? valOrFn(prev) : valOrFn;
           if (activeUser) {
             localStorage.setItem(`journal_excluded_trend_cats_${activeUser.user_id}`, JSON.stringify(next));
+          }
+          return next;
+        });
+      };
+
+      const updateExcludedBarCategories = (valOrFn) => {
+        setExcludedBarCategories(prev => {
+          const next = typeof valOrFn === 'function' ? valOrFn(prev) : valOrFn;
+          if (activeUser) {
+            localStorage.setItem(`journal_excluded_bar_cats_${activeUser.user_id}`, JSON.stringify(next));
           }
           return next;
         });
@@ -359,7 +413,6 @@
         setRangeModal(null);
       };
 
-      /* ─── Export (Excel / CSV) Handlers ─── */
       const openExportModal = () => {
         const today = new Date();
         if (selectedDateRange) {
@@ -433,7 +486,7 @@
           const dt = new Date(t.created_at);
           const rawNote = t.note || (t.type === 'EXPENSE' ? 'Expense' : 'Deposit');
           const refMatch = rawNote.match(/\(Ref:\s*([^)]+)\)/i);
-          const cleanNote = rawNote.replace(/\s*\((?:Ref:\s*)?[^)]*\)\s*$/i, '').trim() || rawNote;
+          const cleanNote = extractParty(rawNote);
 
           return {
             Date: dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }),
@@ -449,19 +502,12 @@
 
       const handleDownloadExport = (format) => {
         const { error, rows } = getExportRows();
-        if (error) {
-          setExportError(error);
-          return;
-        }
-        if (rows.length === 0) {
-          setExportError('No transactions found in the selected date range.');
-          return;
-        }
+        if (error) { setExportError(error); return; }
+        if (rows.length === 0) { setExportError('No transactions found in the selected date range.'); return; }
 
         const formatted = buildFormattedExportData(rows);
         const safeUser = (activeUser?.name || 'Journal').replace(/[^a-z0-9]/gi, '_');
-        const tag = exportType.toLowerCase();
-        const filenameBase = `${safeUser}_${tag}_${exportFrom}_to_${exportTo}`;
+        const filenameBase = `${safeUser}_${exportType.toLowerCase()}_${exportFrom}_to_${exportTo}`;
 
         if (format === 'CSV') {
           const headers = Object.keys(formatted[0]);
@@ -503,15 +549,9 @@
 
           const ws = window.XLSX.utils.json_to_sheet(sheetRows);
           ws['!cols'] = [
-            { wch: 14 }, // Date
-            { wch: 11 }, // Time
-            { wch: 10 }, // Type
-            { wch: 24 }, // Category
-            { wch: 32 }, // Merchant / Note
-            { wch: 18 }, // Reference ID
-            { wch: 15 }, // Amount
+            { wch: 14 }, { wch: 11 }, { wch: 10 },
+            { wch: 24 }, { wch: 32 }, { wch: 18 }, { wch: 15 },
           ];
-
           const wb = window.XLSX.utils.book_new();
           window.XLSX.utils.book_append_sheet(wb, ws, 'Transactions');
           window.XLSX.writeFile(wb, `${filenameBase}.xlsx`);
@@ -531,23 +571,13 @@
         return { start: getStartOfMonth(now), end: endOfToday, label: 'This Month' };
       };
 
-      const updateExcludedBarCategories = (valOrFn) => {
-        setExcludedBarCategories(prev => {
-          const next = typeof valOrFn === 'function' ? valOrFn(prev) : valOrFn;
-          if (activeUser) {
-            localStorage.setItem(`journal_excluded_bar_cats_${activeUser.user_id}`, JSON.stringify(next));
-          }
-          return next;
-        });
-      };
-
       const handleAddCategory = async (e) => {
         e.preventDefault();
         const trimmed = newCatInput.trim();
         if (!trimmed || !activeUser) return;
 
         if (categories.some(c => c.toLowerCase() === trimmed.toLowerCase())) {
-          alert('Category already exists!');
+          showToast('Category already exists');
           return;
         }
 
@@ -559,16 +589,13 @@
           setNewCatInput('');
           fetchCategories();
         } else {
-          alert('Failed to add category to Supabase.');
+          showToast('Failed to add category');
         }
       };
 
       const handleRemoveCategory = async (catToRemove) => {
-        if (catToRemove === 'General') {
-          alert('Cannot remove default "General" category.');
-          return;
-        }
-        if (!confirm(`Remove category "${catToRemove}"? Any existing entries using this category will be changed to "General".`)) return;
+        if (catToRemove === 'General') return;
+        if (!confirm(`Remove category "${catToRemove}"? Existing entries using it will change to "General".`)) return;
 
         const { error: updateError } = await supabase
           .from('expenses')
@@ -577,8 +604,7 @@
           .eq('category', catToRemove);
 
         if (updateError) {
-          console.error("Failed to reassign expenses in Supabase:", updateError);
-          alert("Error updating related expenses in database.");
+          showToast("Error updating related expenses");
           return;
         }
 
@@ -589,18 +615,18 @@
           .eq('name', catToRemove);
 
         if (deleteError) {
-          console.error("Failed to delete category from Supabase:", deleteError);
-          alert("Failed to delete category from Supabase.");
+          showToast("Failed to delete category");
           return;
         }
 
         setCategories(prev => prev.filter(c => c !== catToRemove));
         updateExcludedTrendCategories(prev => prev.filter(c => c !== catToRemove));
+        updateExcludedBarCategories(prev => prev.filter(c => c !== catToRemove));
         setExcludedPieCategories(prev => prev.filter(c => c !== catToRemove));
         fetchData();
       };
 
-      const handleLogin = (e) => {
+      const handleLogin = async (e) => {
         e.preventDefault();
         setPinError('');
         if (!selectedLoginUser) {
@@ -608,9 +634,10 @@
           return;
         }
 
-        const userPin = selectedLoginUser.pin ? String(selectedLoginUser.pin) : '1234';
-        if (String(enteredPin).trim() === userPin.trim()) {
-          setActiveUser(selectedLoginUser);
+        const ok = await verifyPin(selectedLoginUser, enteredPin);
+        if (ok) {
+          const safeUser = { user_id: selectedLoginUser.user_id, name: selectedLoginUser.name, pin: selectedLoginUser.pin };
+          setActiveUser(safeUser);
           localStorage.setItem('journal_logged_user_id', selectedLoginUser.user_id);
           setEnteredPin('');
         } else {
@@ -628,6 +655,7 @@
         setEnteredPin('');
         setTransactions([]);
         setCategories([]);
+        setBulkPrompt(null);
       };
 
       const handleTogglePrivacy = () => {
@@ -649,16 +677,15 @@
         setShowPinRevealModal(true);
       };
 
-      const handleVerifyRevealPin = (e) => {
+      const handleVerifyRevealPin = async (e) => {
         e.preventDefault();
         setRevealPinError('');
-        const userPin = activeUser.pin ? String(activeUser.pin) : '1234';
-        if (String(revealPin).trim() === userPin.trim()) {
+        const ok = await verifyPin(activeUser, revealPin);
+        if (ok) {
           setIsBalanceRevealed(true);
           if (activeUser) {
             sessionStorage.setItem(`journal_balance_revealed_${activeUser.user_id}`, 'true');
           }
-
           if (pendingPrivacyAction === 'TURN_OFF_SETTING') {
             setHideBalanceSetting(false);
             if (activeUser) {
@@ -696,10 +723,27 @@
         );
       };
 
+      const handleManualRefresh = async () => {
+        if (isSyncing) return;
+        setIsSyncing(true);
+        try {
+          if (EDGE_FUNCTION_NAME) {
+            await supabase.functions.invoke(EDGE_FUNCTION_NAME);
+          }
+          await fetchData();
+          showToast(EDGE_FUNCTION_NAME ? 'Synced emails & refreshed' : 'Journal refreshed');
+        } catch {
+          await fetchData();
+          showToast('Refreshed from database');
+        } finally {
+          setIsSyncing(false);
+        }
+      };
+
       const calculateMetrics = () => {
         const now = new Date();
         const todayStr = now.toDateString();
-        
+
         let spentToday = 0;
         let overallExp = 0;
         let overallDep = 0;
@@ -713,11 +757,14 @@
           const tDate = new Date(item.created_at);
           const amt = Number(item.amount) || 0;
           const isExpense = item.type === 'EXPENSE';
+          const isSelfTransfer = isExpense && (item.category || '').toLowerCase() === 'self transfer';
 
           if (isExpense) overallExp += amt;
           else overallDep += amt;
 
-          if (isExpense && tDate.toDateString() === todayStr) {
+          const skipFromSpend = excludeSelfTransfers && isSelfTransfer;
+
+          if (isExpense && !skipFromSpend && tDate.toDateString() === todayStr) {
             spentToday += amt;
           }
 
@@ -729,8 +776,11 @@
           }
 
           if (includeInSummary) {
-            if (isExpense) summaryExp += amt;
-            else summaryDep += amt;
+            if (isExpense) {
+              if (!skipFromSpend) summaryExp += amt;
+            } else {
+              summaryDep += amt;
+            }
           }
         });
 
@@ -748,33 +798,115 @@
         if (!confirm("Remove this entry?")) return;
         const table = type === 'EXPENSE' ? 'expenses' : 'deposits';
         const { error } = await supabase.from(table).delete().eq('id', id);
-        if (!error) fetchData();
-      };
-
-      const handleCategoryChange = async (id, type, newCategory) => {
-        if (type !== 'EXPENSE') return;
-
-        setTransactions(prev => prev.map(item => item.id === id ? { ...item, category: newCategory } : item));
-
-        const { error } = await supabase
-          .from('expenses')
-          .update({ category: newCategory })
-          .eq('id', id);
-
-        if (error) {
-          console.error("Failed to update category in Supabase:", error);
+        if (!error) {
+          setExpandedTxKey(null);
           fetchData();
         }
       };
 
-      const handleAddManual = async (e) => {
+      const handleCategoryChange = async (item, newCategory) => {
+        if (item.type !== 'EXPENSE') return;
+
+        setTransactions(prev => prev.map(t => (t.id === item.id && t.type === 'EXPENSE') ? { ...t, category: newCategory } : t));
+
+        const { error } = await supabase
+          .from('expenses')
+          .update({ category: newCategory })
+          .eq('id', item.id);
+
+        if (error) {
+          fetchData();
+          showToast('Failed to update category');
+          return;
+        }
+
+        const party = extractParty(item.note);
+        if (party && !['expense', 'hdfc transaction'].includes(party.toLowerCase())) {
+          const matchingIds = transactions
+            .filter(t =>
+              t.type === 'EXPENSE' &&
+              t.id !== item.id &&
+              extractParty(t.note).toLowerCase() === party.toLowerCase() &&
+              (t.category || 'General') !== newCategory
+            )
+            .map(t => t.id);
+
+          if (matchingIds.length > 0) {
+            setBulkPrompt({ party, newCategory, ids: matchingIds });
+          }
+        }
+      };
+
+      const handleApplyBulkCategory = async () => {
+        if (!bulkPrompt) return;
+        const { ids, newCategory, party } = bulkPrompt;
+        setBulkPrompt(null);
+
+        const { error } = await supabase
+          .from('expenses')
+          .update({ category: newCategory })
+          .in('id', ids);
+
+        if (!error) {
+          setTransactions(prev => prev.map(t =>
+            t.type === 'EXPENSE' && ids.includes(t.id) ? { ...t, category: newCategory } : t
+          ));
+          showToast(`Updated ${ids.length} "${party}" entries to ${newCategory}`);
+        } else {
+          showToast('Bulk update failed');
+          fetchData();
+        }
+      };
+
+      const openNewComposer = () => {
+        setEditingTx(null);
+        setManualType('EXPENSE');
+        setManualAmount('');
+        setManualNote('');
+        setManualCategory(categories[0] || 'General');
+        setManualDate(toDateTimeLocalValue());
+        setShowComposer(true);
+      };
+
+      const openEditComposer = (item) => {
+        setEditingTx(item);
+        setManualType(item.type);
+        setManualAmount(String(item.amount));
+        setManualNote(item.note || '');
+        setManualCategory(item.category || 'General');
+        setManualDate(toDateTimeLocalValue(item.created_at));
+        setShowComposer(true);
+      };
+
+      const handleSaveComposer = async (e) => {
         e.preventDefault();
         if (!manualAmount || !activeUser) return;
 
+        const isoDate = manualDate ? new Date(manualDate).toISOString() : new Date().toISOString();
+        const parsedAmt = parseFloat(manualAmount);
+
+        if (editingTx) {
+          const table = editingTx.type === 'EXPENSE' ? 'expenses' : 'deposits';
+          const payload = editingTx.type === 'EXPENSE'
+            ? { amount: parsedAmt, note: manualNote || 'Expense', category: manualCategory, created_at: isoDate }
+            : { amount: parsedAmt, note: manualNote || 'Deposit', created_at: isoDate };
+
+          const { error } = await supabase.from(table).update(payload).eq('id', editingTx.id);
+          if (!error) {
+            setShowComposer(false);
+            setEditingTx(null);
+            fetchData();
+            showToast('Entry updated');
+          } else {
+            showToast('Failed to update entry');
+          }
+          return;
+        }
+
         const table = manualType === 'EXPENSE' ? 'expenses' : 'deposits';
-        const payload = manualType === 'EXPENSE' 
-          ? { user_id: activeUser.user_id, amount: parseFloat(manualAmount), note: manualNote || 'Expense', category: manualCategory }
-          : { user_id: activeUser.user_id, amount: parseFloat(manualAmount), note: manualNote || 'Deposit' };
+        const payload = manualType === 'EXPENSE'
+          ? { user_id: activeUser.user_id, amount: parsedAmt, note: manualNote || 'Expense', category: manualCategory, created_at: isoDate }
+          : { user_id: activeUser.user_id, amount: parsedAmt, note: manualNote || 'Deposit', created_at: isoDate };
 
         const { data, error } = await supabase.from(table).insert(payload).select();
         if (!error && data) {
@@ -790,13 +922,14 @@
         setSelectedDateRange(null);
         setSelectedDateFilter(dateStr);
       };
-
+      // --- END OF PART 1A (Paste Part 1B directly below this line) ---
       useEffect(() => {
         if (!activeUser) return;
 
         let isMounted = true;
         const channelName = `realtime_user_${activeUser.user_id}`;
         const userId = String(activeUser.user_id);
+        let currentRtStatus = 'CONNECTING';
 
         const belongsToUser = (payload) => {
           const newUid = payload?.new?.user_id;
@@ -839,12 +972,7 @@
           if (payload.eventType === 'INSERT') {
             if (navigator.vibrate) navigator.vibrate([80, 40]);
             const label = type === 'EXPENSE' ? 'Expense' : 'Deposit';
-            setLiveNotification(`+ ₹${row.amount} (${row.note || label})`);
-            window.clearTimeout(window.__journalLiveNotificationTimer);
-            window.__journalLiveNotificationTimer = window.setTimeout(
-              () => setLiveNotification(null),
-              4000
-            );
+            showToast(`+ ₹${row.amount} (${row.note || label})`);
           }
         };
 
@@ -866,73 +994,58 @@
           .channel(channelName)
           .on(
             'postgres_changes',
-            {
-              event: '*',
-              schema: 'public',
-              table: 'expenses',
-              filter: `user_id=eq.${activeUser.user_id}`
-            },
+            { event: '*', schema: 'public', table: 'expenses', filter: `user_id=eq.${activeUser.user_id}` },
             payload => upsertTransactionFromPayload(payload, 'EXPENSE')
           )
           .on(
             'postgres_changes',
-            {
-              event: '*',
-              schema: 'public',
-              table: 'deposits',
-              filter: `user_id=eq.${activeUser.user_id}`
-            },
+            { event: '*', schema: 'public', table: 'deposits', filter: `user_id=eq.${activeUser.user_id}` },
             payload => upsertTransactionFromPayload(payload, 'DEPOSIT')
           )
           .on(
             'postgres_changes',
-            {
-              event: '*',
-              schema: 'public',
-              table: 'categories',
-              filter: `user_id=eq.${activeUser.user_id}`
-            },
+            { event: '*', schema: 'public', table: 'categories', filter: `user_id=eq.${activeUser.user_id}` },
             handleCategoryRealtime
           )
           .subscribe(status => {
             if (!isMounted) return;
 
             if (status === 'SUBSCRIBED') {
+              currentRtStatus = 'CONNECTED';
               setRealtimeStatus('CONNECTED');
-              console.info('[Financial Journal] Supabase Realtime: SUBSCRIBED');
             } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+              currentRtStatus = 'DEGRADED';
               setRealtimeStatus('DEGRADED');
-              console.error(
-                `[Financial Journal] Supabase Realtime status: ${status}. ` +
-                'Check Realtime publication and RLS policies in Supabase.'
-              );
-              setLiveNotification('⚠ Live Sync unavailable');
-              window.clearTimeout(window.__journalLiveNotificationTimer);
-              window.__journalLiveNotificationTimer = window.setTimeout(
-                () => setLiveNotification(null),
-                5000
-              );
+              showToast('⚠ Live Sync degraded — polling active', 5000);
               fetchData();
             } else if (status === 'CLOSED') {
+              currentRtStatus = 'DISCONNECTED';
               setRealtimeStatus('DISCONNECTED');
-              console.warn('[Financial Journal] Supabase Realtime channel closed.');
             }
           });
 
         const fallbackPoll = window.setInterval(() => {
-          if (isMounted) fetchData();
+          if (isMounted && currentRtStatus !== 'CONNECTED' && !document.hidden) {
+            fetchData();
+          }
         }, 15000);
+
+        const onVisibilityChange = () => {
+          if (isMounted && !document.hidden) fetchData();
+        };
+        document.addEventListener('visibilitychange', onVisibilityChange);
 
         return () => {
           isMounted = false;
           window.clearInterval(fallbackPoll);
+          document.removeEventListener('visibilitychange', onVisibilityChange);
           window.clearTimeout(window.__journalLiveNotificationTimer);
           supabase.removeChannel(channel);
           setRealtimeStatus('DISCONNECTED');
         };
       }, [activeUser]);
 
-      /* Doughnut / Pie Chart rendering logic */
+      /* Doughnut / Pie Chart */
       useEffect(() => {
         if (!chartRef.current || !activeUser) return;
 
@@ -1030,32 +1143,39 @@
               }
             },
             plugins: {
-              legend: { 
-                position: 'bottom', 
+              legend: {
+                position: 'bottom',
                 onClick: (e, legendItem) => {
                   const clickedCat = legendItem.text;
                   if (clickedCat === 'Other (<2%)' || clickedCat === 'No Data') return;
-                  setExcludedPieCategories(prev => 
-                    prev.includes(clickedCat) 
-                      ? prev.filter(c => c !== clickedCat) 
+                  setExcludedPieCategories(prev =>
+                    prev.includes(clickedCat)
+                      ? prev.filter(c => c !== clickedCat)
                       : [...prev, clickedCat]
                   );
                 },
-                labels: { 
+                labels: {
                   color: '#E2E8F0',
-                  font: { size: 9, weight: '500' }, 
-                  boxWidth: 6, 
+                  font: { size: 9, weight: '500' },
+                  boxWidth: 6,
                   usePointStyle: true,
                   padding: 6
-                } 
+                }
               }
             },
             cutout: '68%'
           }
         });
+
+        return () => {
+          if (chartInstance.current) {
+            chartInstance.current.destroy();
+            chartInstance.current = null;
+          }
+        };
       }, [transactions, activeUser, chartTimeframe, excludedPieCategories, selectedDateFilter, selectedDateRange]);
 
-      /* Trend Line Chart (7 Days vs 7 Weeks) rendering logic */
+      /* Trend Line Chart (7 Days / 7 Weeks) */
       useEffect(() => {
         if (!trendChartRef.current || !activeUser) return;
 
@@ -1071,28 +1191,18 @@
             const dateStr = d.toDateString();
             const dayLabel = d.toLocaleDateString('en-US', { weekday: 'narrow' });
             const fullDayLabel = d.toLocaleDateString('en-US', { weekday: 'short' });
-            
+
             const daySpend = transactions
               .filter(t => {
                 if (t.type !== 'EXPENSE') return false;
                 if (new Date(t.created_at).toDateString() !== dateStr) return false;
-                
-                const cat = t.category || 'General';
-                if (excludedTrendCategories.includes(cat)) {
-                  return false;
-                }
-                return true;
+                return !excludedTrendCategories.includes(t.category || 'General');
               })
               .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
             days.push(dayLabel);
             amounts.push(daySpend);
-            dayDetails.push({
-              dayLabel,
-              fullDayLabel,
-              dateStr,
-              spend: daySpend
-            });
+            dayDetails.push({ dayLabel, fullDayLabel, dateStr, spend: daySpend });
           }
         } else {
           const currentMon = getStartOfWeek(today);
@@ -1120,10 +1230,7 @@
                 if (t.type !== 'EXPENSE') return false;
                 const tDate = new Date(t.created_at);
                 if (tDate < weekStart || tDate > weekEnd) return false;
-
-                const cat = t.category || 'General';
-                if (excludedTrendCategories.includes(cat)) return false;
-                return true;
+                return !excludedTrendCategories.includes(t.category || 'General');
               })
               .reduce((sum, t) => sum + Number(t.amount || 0), 0);
 
@@ -1177,11 +1284,8 @@
             },
             onClick: (evt, activeElements) => {
               if (activeElements && activeElements.length > 0) {
-                const index = activeElements[0].index;
-                const selectedData = dayDetails[index];
-                if (selectedData) {
-                  handleTrendCubeClick(selectedData);
-                }
+                const selectedData = dayDetails[activeElements[0].index];
+                if (selectedData) handleTrendCubeClick(selectedData);
               }
             },
             plugins: {
@@ -1195,8 +1299,7 @@
                 callbacks: {
                   title: (items) => {
                     if (!items.length) return '';
-                    const idx = items[0].dataIndex;
-                    return dayDetails[idx]?.fullDayLabel || items[0].label;
+                    return dayDetails[items[0].dataIndex]?.fullDayLabel || items[0].label;
                   },
                   label: (ctx) => ` Spent: ₹${ctx.parsed.y.toLocaleString('en-IN')}`
                 }
@@ -1209,19 +1312,26 @@
               },
               y: {
                 grid: { color: '#2A2F36', drawBorder: false },
-                ticks: { 
-                  color: '#6B7280', 
+                ticks: {
+                  color: '#6B7280',
                   font: { size: 8 },
-                  callback: (val) => val >= 1000 ? `₹${(val/1000).toFixed(1)}k` : `₹${val}`
+                  callback: (val) => val >= 1000 ? `₹${(val / 1000).toFixed(1)}k` : `₹${val}`
                 },
                 beginAtZero: true
               }
             }
           }
         });
+
+        return () => {
+          if (trendChartInstance.current) {
+            trendChartInstance.current.destroy();
+            trendChartInstance.current = null;
+          }
+        };
       }, [transactions, activeUser, excludedTrendCategories, trendMode]);
 
-      /* Top 5 Spending Categories bar chart (+ "Others"); excluding one pulls the next up */
+      /* Top 5 Spending Categories Bar Chart */
       useEffect(() => {
         if (!barChartRef.current || !activeUser) return;
 
@@ -1296,8 +1406,7 @@
             layout: { padding: { right: 44 } },
             onHover: (event, chartElement) => {
               if (event.native) {
-                const el = chartElement[0];
-                event.native.target.style.cursor = el ? 'pointer' : 'default';
+                event.native.target.style.cursor = chartElement[0] ? 'pointer' : 'default';
               }
             },
             onClick: (evt, activeElements) => {
@@ -1350,6 +1459,13 @@
             }
           }
         });
+
+        return () => {
+          if (barChartInstance.current) {
+            barChartInstance.current.destroy();
+            barChartInstance.current = null;
+          }
+        };
       }, [transactions, activeUser, barTimeframe, barDateRange, excludedBarCategories]);
 
       const groupTransactionsByDate = (txs) => {
@@ -1399,14 +1515,9 @@
       };
 
       const handleCalendarDateClick = (day) => {
-        const targetDate = new Date(calYear, calMonth, day);
-        const dateStr = targetDate.toDateString();
-        const formatted = targetDate.toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
-        
-        if (window.confirm(`Load Journal stream for ${formatted}?`)) {
-          setShowCalendarModal(false);
-          loadJournalForDate(dateStr);
-        }
+        const dateStr = new Date(calYear, calMonth, day).toDateString();
+        setShowCalendarModal(false);
+        loadJournalForDate(dateStr);
       };
 
       const handleTrendCubeClick = (d) => {
@@ -1447,8 +1558,8 @@
                           type="button"
                           onClick={() => { setSelectedLoginUser(u); setPinError(''); }}
                           className={`p-3 text-left rounded-lg border text-xs font-medium transition-all ${
-                            isSelected 
-                              ? 'bg-sage/10 border-sage text-primaryText' 
+                            isSelected
+                              ? 'bg-sage/10 border-sage text-primaryText'
                               : 'bg-appBg border-borderMuted text-secondaryText hover:border-secondaryText'
                           }`}
                         >
@@ -1462,8 +1573,9 @@
                 {selectedLoginUser && (
                   <div>
                     <label className="block text-[11px] font-medium text-secondaryText mb-1">Enter Security PIN</label>
-                    <input 
-                      type="password" 
+                    <input
+                      type="password"
+                      inputMode="numeric"
                       maxLength="6"
                       required
                       placeholder="••••"
@@ -1477,8 +1589,8 @@
 
                 {pinError && <p className="text-[11px] text-expenseColor text-center">{pinError}</p>}
 
-                <button 
-                  type="submit" 
+                <button
+                  type="submit"
                   disabled={!selectedLoginUser}
                   className="w-full bg-sage text-appBg font-medium py-2.5 rounded-lg text-xs hover:opacity-90 disabled:opacity-40 transition-all"
                 >
@@ -1490,10 +1602,16 @@
         );
       }
 
+      const q = searchQuery.trim().toLowerCase();
       const filteredTransactions = transactions.filter(t => {
         if (filter === 'EXPENSES' && t.type !== 'EXPENSE') return false;
         if (filter === 'DEPOSITS' && t.type !== 'DEPOSIT') return false;
-        
+
+        if (q) {
+          const hay = `${t.note || ''} ${t.category || ''}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+
         if (barStream) {
           if (t.type !== 'EXPENSE') return false;
           const d = new Date(t.created_at);
@@ -1534,11 +1652,33 @@
 
       return (
         <div className="max-w-2xl mx-auto px-4 sm:px-6 py-6 md:py-12 pb-28">
-          
+
           {liveNotification && (
-            <div className="fixed top-6 left-1/2 -translate-x-1/2 bg-surface border border-borderMuted text-primaryText text-xs px-4 py-2.5 rounded-lg shadow-xl z-50 flex items-center gap-2">
-              <span className="w-2 h-2 rounded-full bg-sage animate-pulse"></span>
-              <span>{liveNotification}</span>
+            <div className="fixed top-6 left-1/2 -translate-x-1/2 bg-surface border border-borderMuted text-primaryText text-xs px-4 py-2.5 rounded-lg shadow-xl z-50 flex items-center gap-2 max-w-[90vw]">
+              <span className="w-2 h-2 rounded-full bg-sage animate-pulse flex-shrink-0"></span>
+              <span className="truncate">{liveNotification}</span>
+            </div>
+          )}
+
+          {bulkPrompt && (
+            <div className="fixed bottom-20 left-1/2 -translate-x-1/2 bg-surface border border-sage/50 text-primaryText text-xs px-4 py-3 rounded-xl shadow-2xl z-50 flex flex-wrap items-center gap-2 max-w-[92vw]">
+              <span>
+                Apply <strong>{bulkPrompt.newCategory}</strong> to {bulkPrompt.ids.length} other <strong>{bulkPrompt.party}</strong> entries?
+              </span>
+              <div className="flex items-center gap-1.5 ml-auto">
+                <button
+                  onClick={() => setBulkPrompt(null)}
+                  className="px-2.5 py-1 rounded border border-borderMuted text-secondaryText hover:text-primaryText text-[11px]"
+                >
+                  Dismiss
+                </button>
+                <button
+                  onClick={handleApplyBulkCategory}
+                  className="px-2.5 py-1 rounded bg-sage text-appBg font-medium text-[11px] hover:opacity-90"
+                >
+                  Apply All
+                </button>
+              </div>
             </div>
           )}
 
@@ -1546,11 +1686,23 @@
           <header className="mb-8">
             <div className="flex items-center justify-between mb-4 pb-3 border-b border-borderMuted/40">
               <div className="flex items-center gap-2">
-                <span className="w-2 h-2 rounded-full bg-sage animate-pulse"></span>
-                <span className="text-[11px] font-semibold text-secondaryText tracking-wide uppercase">{realtimeStatus === 'CONNECTED' ? 'Live Sync' : realtimeStatus === 'DEGRADED' ? 'Live Sync • Fallback' : 'Syncing…'}</span>
+                <span className={`w-2 h-2 rounded-full ${realtimeStatus === 'CONNECTED' ? 'bg-sage animate-pulse' : 'bg-amber-400'}`}></span>
+                <span className="text-[11px] font-semibold text-secondaryText tracking-wide uppercase">
+                  {realtimeStatus === 'CONNECTED' ? 'Live Sync' : realtimeStatus === 'DEGRADED' ? 'Live Sync • Polling' : 'Syncing…'}
+                </span>
               </div>
-              
+
               <div className="flex items-center gap-2">
+                <button
+                  onClick={handleManualRefresh}
+                  disabled={isSyncing}
+                  className="px-2.5 py-1.5 text-secondaryText hover:text-primaryText bg-surface border border-borderMuted/80 rounded-lg text-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  title={EDGE_FUNCTION_NAME ? "Sync Gmail alerts & refresh" : "Refresh data"}
+                >
+                  <span className={isSyncing ? 'inline-block animate-spin' : ''}>🔄</span>
+                  <span className="hidden sm:inline text-[11px] font-medium">Sync</span>
+                </button>
+
                 <button
                   onClick={openExportModal}
                   className="px-2.5 py-1.5 text-secondaryText hover:text-primaryText bg-surface border border-borderMuted/80 rounded-lg text-xs flex items-center gap-1.5 transition-colors"
@@ -1568,8 +1720,8 @@
                   <span>⚙️</span>
                   <span className="hidden sm:inline text-[11px] font-medium">Categories</span>
                 </button>
-                
-                <button 
+
+                <button
                   onClick={handleLogout}
                   className="px-2.5 py-1.5 text-secondaryText hover:text-expenseColor bg-surface border border-borderMuted/80 rounded-lg text-xs transition-colors flex items-center gap-1"
                   title="Lock Dashboard"
@@ -1598,8 +1750,8 @@
           <section className="mb-10 bg-surface/40 border border-borderMuted/60 p-4 sm:p-5 rounded-2xl">
             <div className="flex items-center justify-between mb-2">
               <span className="text-[11px] font-semibold text-secondaryText uppercase tracking-wider">Available Balance</span>
-              
-              <button 
+
+              <button
                 onClick={handleTogglePrivacy}
                 className="text-[11px] text-secondaryText hover:text-primaryText flex items-center gap-1.5 bg-appBg/80 border border-borderMuted px-2.5 py-1 rounded-full transition-colors"
               >
@@ -1610,7 +1762,7 @@
 
             <div className="my-3">
               {isBalanceMasked ? (
-                <button 
+                <button
                   onClick={handleOpenRevealModal}
                   className="w-full text-left group flex items-center justify-between gap-2 p-2 -ml-2 rounded-xl hover:bg-appBg/40 transition-all cursor-pointer"
                 >
@@ -1627,7 +1779,7 @@
                     ₹{metrics.netBalance.toLocaleString('en-IN')}
                   </div>
                   {hideBalanceSetting && isBalanceRevealed && (
-                    <button 
+                    <button
                       onClick={() => {
                         setIsBalanceRevealed(false);
                         if (activeUser) {
@@ -1644,15 +1796,33 @@
             </div>
 
             <div className="mt-4 pt-4 border-t border-borderMuted/60">
-              <div className="flex items-center justify-between mb-3">
-                <span className="text-[11px] font-medium text-secondaryText uppercase tracking-wider">Financial Overview</span>
+              <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-medium text-secondaryText uppercase tracking-wider">Financial Overview</span>
+                  <button
+                    onClick={() => {
+                      const next = !excludeSelfTransfers;
+                      setExcludeSelfTransfers(next);
+                      if (activeUser) localStorage.setItem(`journal_excl_self_${activeUser.user_id}`, String(next));
+                    }}
+                    className={`text-[9px] px-2 py-0.5 rounded-full border transition-colors ${
+                      excludeSelfTransfers
+                        ? 'bg-sage/10 border-sage/30 text-sage font-medium'
+                        : 'bg-appBg/60 border-borderMuted text-secondaryText hover:text-primaryText'
+                    }`}
+                    title="Exclude 'Self Transfer' entries from Spent Today & Overview Expenses"
+                  >
+                    {excludeSelfTransfers ? 'Excl. Self Transfer' : 'Incl. Self Transfer'}
+                  </button>
+                </div>
+
                 <div className="flex gap-1 bg-appBg/60 p-0.5 rounded-lg border border-borderMuted/80 text-[10px]">
                   {['WEEK', 'MONTH', 'ALL'].map((tf) => (
                     <button
                       key={tf}
                       onClick={() => setSummaryTimeframe(tf)}
                       className={`px-2 py-0.5 rounded-md transition-colors ${
-                        summaryTimeframe === tf ? 'bg-surface text-primaryText font-medium shadow-xs' : 'text-secondaryText hover:text-primaryText'
+                        summaryTimeframe === tf ? 'bg-surface text-primaryText font-medium shadow-sm' : 'text-secondaryText hover:text-primaryText'
                       }`}
                     >
                       {tf === 'WEEK' ? 'Week (Mon-Today)' : tf === 'MONTH' ? 'Month (1st-Today)' : 'All'}
@@ -1680,8 +1850,8 @@
 
           {/* Charts Section */}
           <section className="grid grid-cols-1 sm:grid-cols-2 gap-6 mb-12">
-            
-            {/* Activity Trend Line Graph (7 Days / 7 Calendar Weeks) */}
+
+            {/* Activity Trend Line Graph */}
             <div className="order-2 sm:order-1 bg-surface border border-borderMuted/60 p-4 rounded-lg flex flex-col justify-between min-h-[280px]">
               <div className="flex justify-between items-center mb-2 flex-wrap gap-1">
                 <div className="flex items-center gap-1.5">
@@ -1701,12 +1871,12 @@
                     </button>
                   </div>
                 </div>
-                
+
                 <button
                   onClick={() => setShowTrendFilterModal(true)}
                   className={`text-[10px] border px-2 py-0.5 rounded transition-colors flex items-center gap-1 ${
                     excludedTrendCategories.length > 0
-                      ? 'bg-expenseColor/20 text-expenseColor border-expenseColor/40 font-medium' 
+                      ? 'bg-expenseColor/20 text-expenseColor border-expenseColor/40 font-medium'
                       : 'bg-appBg border-borderMuted text-secondaryText hover:text-primaryText'
                   }`}
                   title="Filter categories from line chart"
@@ -1734,18 +1904,18 @@
                   {trendDaysData.map((d, idx) => {
                     const isSelected = selectedDateFilter === d.dateStr || (selectedDateRange && selectedDateRange.label === d.fullDayLabel);
                     return (
-                      <button 
-                        key={idx} 
+                      <button
+                        key={idx}
                         onClick={() => handleTrendCubeClick(d)}
                         className={`flex flex-col items-center gap-1 group relative cursor-pointer p-1 rounded-md transition-all ${
                           isSelected ? 'ring-2 ring-sage bg-sage/10' : 'hover:bg-appBg/60'
                         }`}
                         title={`Click to filter breakdown & stream for ${d.fullDayLabel}`}
                       >
-                        <div 
+                        <div
                           className={`w-full h-8 sm:h-9 rounded-md border transition-all ${getCubeBg(d.spend, maxTrendSpend)} group-hover:scale-105`}
                         />
-                        
+
                         <div className="flex flex-col items-center leading-none mt-0.5 w-full">
                           <span className={`text-[10px] font-medium ${isSelected ? 'text-sage font-bold' : 'text-secondaryText/90'}`}>{d.dayLabel}</span>
                           <span className="text-[9px] font-semibold text-primaryText/90 mt-1 truncate w-full tracking-tighter">
@@ -1776,7 +1946,7 @@
                     </button>
                   )}
                 </div>
-                
+
                 <div className="flex gap-1 bg-appBg/60 p-0.5 rounded border border-borderMuted/80 text-[10px]">
                   <button
                     onClick={() => { setSelectedDateRange(null); setSelectedDateFilter(null); setChartTimeframe('WEEK'); }}
@@ -1881,63 +2051,39 @@
 
           {/* Timeline Feed */}
           <section id="journal-stream">
-            <div className="flex items-center justify-between mb-6 flex-wrap gap-2">
+            <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-xs font-medium text-secondaryText uppercase tracking-wider">Journal Stream</h2>
-                
+
                 {barStream && (
                   <div className="flex items-center gap-1.5 bg-sage/10 border border-sage/30 text-sage text-[10px] px-2 py-0.5 rounded-full font-medium">
                     <span>📊 {barStream.label} · {barStream.period}</span>
-                    <button
-                      onClick={() => setBarStream(null)}
-                      className="hover:text-primaryText font-bold ml-1"
-                      title="Clear bar chart filter"
-                    >
-                      ✕
-                    </button>
+                    <button onClick={() => setBarStream(null)} className="hover:text-primaryText font-bold ml-1" title="Clear bar chart filter">✕</button>
                   </div>
                 )}
 
                 {!barStream && selectedDateFilter && (
                   <div className="flex items-center gap-1.5 bg-sage/10 border border-sage/30 text-sage text-[10px] px-2 py-0.5 rounded-full font-medium">
                     <span>📅 {new Date(selectedDateFilter).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}</span>
-                    <button 
-                      onClick={() => setSelectedDateFilter(null)}
-                      className="hover:text-primaryText font-bold ml-1"
-                      title="Clear date filter"
-                    >
-                      ✕
-                    </button>
+                    <button onClick={() => setSelectedDateFilter(null)} className="hover:text-primaryText font-bold ml-1" title="Clear date filter">✕</button>
                   </div>
                 )}
 
                 {!barStream && selectedDateRange && (
                   <div className="flex items-center gap-1.5 bg-sage/10 border border-sage/30 text-sage text-[10px] px-2 py-0.5 rounded-full font-medium">
                     <span>📅 {selectedDateRange.label}</span>
-                    <button 
-                      onClick={() => setSelectedDateRange(null)}
-                      className="hover:text-primaryText font-bold ml-1"
-                      title="Clear date range filter"
-                    >
-                      ✕
-                    </button>
+                    <button onClick={() => setSelectedDateRange(null)} className="hover:text-primaryText font-bold ml-1" title="Clear date range filter">✕</button>
                   </div>
                 )}
 
                 {!barStream && selectedCategoryFilter && (
                   <div className="flex items-center gap-1.5 bg-sage/10 border border-sage/30 text-sage text-[10px] px-2 py-0.5 rounded-full font-medium">
                     <span>🏷️ {selectedCategoryFilter}</span>
-                    <button 
-                      onClick={() => setSelectedCategoryFilter(null)}
-                      className="hover:text-primaryText font-bold ml-1"
-                      title="Clear category filter"
-                    >
-                      ✕
-                    </button>
+                    <button onClick={() => setSelectedCategoryFilter(null)} className="hover:text-primaryText font-bold ml-1" title="Clear category filter">✕</button>
                   </div>
                 )}
               </div>
-              
+
               <div className="flex gap-2 text-xs">
                 {['ALL', 'EXPENSES', 'DEPOSITS'].map((tab) => (
                   <button
@@ -1953,13 +2099,39 @@
               </div>
             </div>
 
+            {/* Search Bar */}
+            <div className="relative mb-6">
+              <input
+                type="text"
+                placeholder="Search merchant, VPA, ref no., or category..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="w-full bg-surface/50 border border-borderMuted/70 rounded-lg px-3 py-2 pr-8 text-xs text-primaryText placeholder-secondaryText/60 focus:outline-none focus:border-sage"
+              />
+              {searchQuery && (
+                <button
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-secondaryText hover:text-primaryText text-xs"
+                  title="Clear search"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+
             {Object.keys(groupedTransactions).length === 0 ? (
               <div className="text-center py-12 text-secondaryText text-xs bg-surface/20 rounded-lg border border-borderMuted/40">
                 No entries recorded matching the current filters.
-                {(selectedDateFilter || selectedDateRange || selectedCategoryFilter || barStream) && (
+                {(selectedDateFilter || selectedDateRange || selectedCategoryFilter || barStream || searchQuery) && (
                   <div className="mt-2">
-                    <button 
-                      onClick={() => { setSelectedDateFilter(null); setSelectedDateRange(null); setSelectedCategoryFilter(null); setBarStream(null); }} 
+                    <button
+                      onClick={() => {
+                        setSelectedDateFilter(null);
+                        setSelectedDateRange(null);
+                        setSelectedCategoryFilter(null);
+                        setBarStream(null);
+                        setSearchQuery('');
+                      }}
                       className="text-sage hover:underline text-xs font-medium"
                     >
                       Clear all filters
@@ -1971,7 +2143,7 @@
               <div className="relative border-l border-borderMuted/80 pl-6 space-y-8 ml-2">
                 {Object.entries(groupedTransactions).map(([dateLabel, items]) => (
                   <div key={dateLabel} className="relative">
-                    
+
                     <div className="text-xs font-medium text-secondaryText mb-3 -ml-6 flex items-center gap-2">
                       <span className="w-2 h-2 rounded-full bg-borderMuted inline-block"></span>
                       <span>{dateLabel}</span>
@@ -1980,27 +2152,28 @@
                     <div className="space-y-3">
                       {items.map((item) => {
                         const isExpense = item.type === 'EXPENSE';
-                        const isExpanded = expandedTxId === item.id;
+                        const txKey = `${item.type}_${item.id}`;
+                        const isExpanded = expandedTxKey === txKey;
 
                         return (
-                          <div 
-                            key={item.id} 
-                            onClick={() => setExpandedTxId(isExpanded ? null : item.id)}
+                          <div
+                            key={txKey}
+                            onClick={() => setExpandedTxKey(isExpanded ? null : txKey)}
                             className="group relative cursor-pointer bg-surface/30 hover:bg-surface border border-borderMuted/40 p-3 rounded-lg transition-all"
                           >
                             <div className="flex items-center justify-between gap-2">
-                              
+
                               <div className="flex items-center gap-2.5 min-w-0">
                                 <span className={`w-2 h-2 rounded-full flex-shrink-0 ${isExpense ? 'bg-expenseColor' : 'bg-incomeColor'}`}></span>
                                 <span className="text-sm font-medium text-primaryText truncate">{item.note || (isExpense ? 'Expense' : 'Deposit')}</span>
-                                
+
                                 {isExpense && (
                                   <select
                                     value={item.category || 'General'}
                                     onClick={(e) => e.stopPropagation()}
                                     onChange={(e) => {
                                       e.stopPropagation();
-                                      handleCategoryChange(item.id, item.type, e.target.value);
+                                      handleCategoryChange(item, e.target.value);
                                     }}
                                     className="bg-appBg border border-borderMuted/80 text-secondaryText hover:text-primaryText text-[10px] rounded px-2 py-0.5 focus:outline-none focus:border-sage cursor-pointer transition-colors"
                                   >
@@ -2010,7 +2183,7 @@
                                   </select>
                                 )}
                               </div>
-                              
+
                               <span className={`text-sm font-medium flex-shrink-0 ${isExpense ? 'text-expenseColor' : 'text-incomeColor'}`}>
                                 {isExpense ? '-' : '+'}₹{Number(item.amount).toLocaleString('en-IN')}
                               </span>
@@ -2020,12 +2193,20 @@
                               <div className="mt-3 pt-3 border-t border-borderMuted/40 flex items-center justify-between text-xs text-secondaryText">
                                 <span>Recorded at {new Date(item.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
 
-                                <button 
-                                  onClick={(e) => { e.stopPropagation(); handleDelete(item.id, item.type); }}
-                                  className="text-expenseColor hover:underline text-[11px]"
-                                >
-                                  Delete Entry
-                                </button>
+                                <div className="flex items-center gap-3">
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); openEditComposer(item); }}
+                                    className="text-sage hover:underline text-[11px]"
+                                  >
+                                    Edit
+                                  </button>
+                                  <button
+                                    onClick={(e) => { e.stopPropagation(); handleDelete(item.id, item.type); }}
+                                    className="text-expenseColor hover:underline text-[11px]"
+                                  >
+                                    Delete Entry
+                                  </button>
+                                </div>
                               </div>
                             )}
                           </div>
@@ -2050,9 +2231,9 @@
             )}
           </section>
 
-          {/* Export Transactions Modal (CSV / Excel) */}
+          {/* Export Transactions Modal */}
           {showExportModal && (
-            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
               <div className="bg-surface border border-borderMuted p-6 rounded-lg w-full max-w-sm shadow-2xl">
                 <div className="flex justify-between items-center mb-1">
                   <h3 className="text-sm font-medium text-primaryText">Export Journal Data</h3>
@@ -2060,7 +2241,6 @@
                 </div>
                 <p className="text-[11px] text-secondaryText mb-4">Download transactions for a custom date range.</p>
 
-                {/* Quick Range Presets */}
                 <div className="flex flex-wrap gap-1.5 mb-4 text-[10px]">
                   {[
                     ['WEEK', 'This Week'],
@@ -2080,7 +2260,6 @@
                   ))}
                 </div>
 
-                {/* Date Inputs */}
                 <div className="grid grid-cols-2 gap-3 mb-4">
                   <label className="text-[11px] text-secondaryText flex flex-col gap-1">
                     From
@@ -2104,15 +2283,10 @@
                   </label>
                 </div>
 
-                {/* Type Filter */}
                 <div className="mb-4">
                   <span className="block text-[11px] text-secondaryText mb-1.5">Include</span>
                   <div className="grid grid-cols-3 gap-1.5 p-1 bg-appBg rounded-md border border-borderMuted text-[11px]">
-                    {[
-                      ['EXPENSES', 'Expenses'],
-                      ['ALL', 'All'],
-                      ['DEPOSITS', 'Deposits'],
-                    ].map(([val, label]) => (
+                    {[['EXPENSES', 'Expenses'], ['ALL', 'All'], ['DEPOSITS', 'Deposits']].map(([val, label]) => (
                       <button
                         key={val}
                         type="button"
@@ -2127,7 +2301,6 @@
                   </div>
                 </div>
 
-                {/* Live Summary Preview */}
                 {!exportPreview.error && (
                   <div className="mb-4 p-2.5 rounded-md bg-appBg/70 border border-borderMuted/70 flex items-center justify-between text-[11px]">
                     <span className="text-secondaryText">
@@ -2141,7 +2314,6 @@
 
                 {exportError && <p className="text-[11px] text-expenseColor mb-3">{exportError}</p>}
 
-                {/* Download Buttons */}
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
@@ -2164,7 +2336,7 @@
 
           {/* Manage Categories Modal */}
           {showCatModal && (
-            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
               <div className="bg-surface border border-borderMuted p-6 rounded-lg w-full max-w-sm shadow-2xl flex flex-col max-h-[85vh]">
                 <div className="flex justify-between items-center mb-4">
                   <h3 className="text-sm font-medium text-primaryText">Manage Categories</h3>
@@ -2172,17 +2344,14 @@
                 </div>
 
                 <form onSubmit={handleAddCategory} className="flex gap-2 mb-4">
-                  <input 
-                    type="text" 
+                  <input
+                    type="text"
                     placeholder="New category name..."
                     value={newCatInput}
                     onChange={(e) => setNewCatInput(e.target.value)}
                     className="flex-1 bg-appBg border border-borderMuted rounded-md px-3 py-1.5 text-xs text-primaryText focus:outline-none focus:border-sage"
                   />
-                  <button 
-                    type="submit" 
-                    className="bg-sage text-appBg px-3 py-1.5 rounded-md text-xs font-medium hover:opacity-90"
-                  >
+                  <button type="submit" className="bg-sage text-appBg px-3 py-1.5 rounded-md text-xs font-medium hover:opacity-90">
                     Add
                   </button>
                 </form>
@@ -2194,12 +2363,11 @@
                         <span className="w-2.5 h-2.5 rounded-full" style={{ backgroundColor: getCategoryColor(cat) }}></span>
                         <span className="text-primaryText font-medium">{cat}</span>
                       </div>
-                      
+
                       {cat !== 'General' ? (
-                        <button 
+                        <button
                           onClick={() => handleRemoveCategory(cat)}
                           className="text-expenseColor hover:text-rose-400 text-xs px-2 py-0.5 rounded border border-expenseColor/20 hover:border-expenseColor"
-                          title="Delete category permanently"
                         >
                           Remove
                         </button>
@@ -2215,7 +2383,7 @@
 
           {/* Line Chart Filter Modal */}
           {showTrendFilterModal && (
-            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
               <div className="bg-surface border border-borderMuted p-6 rounded-lg w-full max-w-sm shadow-2xl flex flex-col max-h-[85vh]">
                 <div className="flex justify-between items-center mb-2">
                   <h3 className="text-sm font-medium text-primaryText">Filter Line Chart</h3>
@@ -2232,18 +2400,18 @@
                   {categories.map((cat) => {
                     const isExcluded = excludedTrendCategories.includes(cat);
                     return (
-                      <label 
-                        key={cat} 
+                      <label
+                        key={cat}
                         className={`flex items-center justify-between p-2 rounded border cursor-pointer text-xs transition-colors ${
                           !isExcluded ? 'bg-appBg/80 border-borderMuted text-primaryText' : 'bg-appBg/20 border-borderMuted/30 text-secondaryText/50 line-through'
                         }`}
                       >
                         <div className="flex items-center gap-2">
-                          <input 
-                            type="checkbox" 
+                          <input
+                            type="checkbox"
                             checked={!isExcluded}
                             onChange={() => {
-                              updateExcludedTrendCategories(prev => 
+                              updateExcludedTrendCategories(prev =>
                                 isExcluded ? prev.filter(c => c !== cat) : [...prev, cat]
                               );
                             }}
@@ -2257,10 +2425,7 @@
                   })}
                 </div>
 
-                <button 
-                  onClick={() => setShowTrendFilterModal(false)} 
-                  className="w-full bg-sage text-appBg py-2 rounded-md text-xs font-medium hover:opacity-90"
-                >
+                <button onClick={() => setShowTrendFilterModal(false)} className="w-full bg-sage text-appBg py-2 rounded-md text-xs font-medium hover:opacity-90">
                   Done
                 </button>
               </div>
@@ -2269,7 +2434,7 @@
 
           {/* Date Range Modal (pie + bar) */}
           {rangeModal && (
-            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
               <div className="bg-surface border border-borderMuted p-6 rounded-lg w-full max-w-sm shadow-2xl">
                 <div className="flex justify-between items-center mb-2">
                   <h3 className="text-sm font-medium text-primaryText">
@@ -2316,16 +2481,10 @@
                 {rangeError && <p className="text-[11px] text-expenseColor mb-2">{rangeError}</p>}
 
                 <div className="flex gap-2 mt-4">
-                  <button
-                    onClick={() => setRangeModal(null)}
-                    className="flex-1 border border-borderMuted text-secondaryText py-2 rounded-md text-xs hover:text-primaryText"
-                  >
+                  <button onClick={() => setRangeModal(null)} className="flex-1 border border-borderMuted text-secondaryText py-2 rounded-md text-xs hover:text-primaryText">
                     Cancel
                   </button>
-                  <button
-                    onClick={applyRange}
-                    className="flex-1 bg-sage text-appBg py-2 rounded-md text-xs font-medium hover:opacity-90"
-                  >
+                  <button onClick={applyRange} className="flex-1 bg-sage text-appBg py-2 rounded-md text-xs font-medium hover:opacity-90">
                     Apply
                   </button>
                 </div>
@@ -2335,7 +2494,7 @@
 
           {/* Bar Chart Filter Modal */}
           {showBarFilterModal && (
-            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
               <div className="bg-surface border border-borderMuted p-6 rounded-lg w-full max-w-sm shadow-2xl flex flex-col max-h-[85vh]">
                 <div className="flex justify-between items-center mb-2">
                   <h3 className="text-sm font-medium text-primaryText">Filter Top Spending</h3>
@@ -2379,10 +2538,7 @@
                   })}
                 </div>
 
-                <button
-                  onClick={() => setShowBarFilterModal(false)}
-                  className="w-full bg-sage text-appBg py-2 rounded-md text-xs font-medium hover:opacity-90"
-                >
+                <button onClick={() => setShowBarFilterModal(false)} className="w-full bg-sage text-appBg py-2 rounded-md text-xs font-medium hover:opacity-90">
                   Done
                 </button>
               </div>
@@ -2391,10 +2547,10 @@
 
           {/* Calendar Spending Modal */}
           {showCalendarModal && (
-            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
               <div className="bg-surface border border-borderMuted p-5 rounded-lg w-full max-w-sm shadow-2xl">
                 <div className="flex justify-between items-center mb-4">
-                  <button 
+                  <button
                     onClick={() => changeCalMonth(-1)}
                     className="text-secondaryText hover:text-primaryText text-sm px-2 py-1 rounded border border-borderMuted bg-appBg"
                   >
@@ -2403,7 +2559,7 @@
                   <h3 className="text-xs font-medium text-primaryText">
                     {calViewDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })}
                   </h3>
-                  <button 
+                  <button
                     onClick={() => changeCalMonth(1)}
                     className="text-secondaryText hover:text-primaryText text-sm px-2 py-1 rounded border border-borderMuted bg-appBg"
                   >
@@ -2432,8 +2588,8 @@
                         key={day}
                         onClick={() => handleCalendarDateClick(day)}
                         className={`h-12 flex flex-col items-center justify-center rounded-md border text-xs transition-all ${
-                          isToday 
-                            ? 'border-sage bg-sage/10 text-primaryText' 
+                          isToday
+                            ? 'border-sage bg-sage/10 text-primaryText'
                             : 'border-borderMuted/40 bg-appBg/50 hover:bg-surface hover:border-secondaryText text-primaryText'
                         }`}
                       >
@@ -2447,8 +2603,8 @@
                 </div>
 
                 <div className="mt-4 pt-3 border-t border-borderMuted/40 flex justify-between items-center">
-                  <span className="text-[10px] text-secondaryText">Click any date to filter stream</span>
-                  <button 
+                  <span className="text-[10px] text-secondaryText">Tap any date to filter stream</span>
+                  <button
                     onClick={() => setShowCalendarModal(false)}
                     className="bg-appBg border border-borderMuted text-secondaryText hover:text-primaryText px-3 py-1 rounded text-xs"
                   >
@@ -2461,18 +2617,19 @@
 
           {/* PIN Modal */}
           {showPinRevealModal && (
-            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
               <div className="bg-surface border border-borderMuted p-6 rounded-lg w-full max-w-xs shadow-2xl">
                 <h3 className="text-sm font-medium text-primaryText text-center mb-1">Verify PIN</h3>
                 <p className="text-xs text-secondaryText text-center mb-4">
-                  {pendingPrivacyAction === 'TURN_OFF_SETTING' 
-                    ? 'Enter security PIN to disable hide balance mode' 
+                  {pendingPrivacyAction === 'TURN_OFF_SETTING'
+                    ? 'Enter security PIN to disable hide balance mode'
                     : 'Enter security PIN to reveal your total balance'}
                 </p>
 
                 <form onSubmit={handleVerifyRevealPin} className="space-y-4">
-                  <input 
-                    type="password" 
+                  <input
+                    type="password"
+                    inputMode="numeric"
                     maxLength="6"
                     required
                     placeholder="••••"
@@ -2485,15 +2642,15 @@
                   {revealPinError && <p className="text-[11px] text-expenseColor text-center">{revealPinError}</p>}
 
                   <div className="flex gap-2">
-                    <button 
+                    <button
                       type="button"
                       onClick={() => { setShowPinRevealModal(false); setRevealPin(''); setRevealPinError(''); }}
                       className="w-1/2 bg-appBg border border-borderMuted text-secondaryText py-2 rounded-md text-xs font-medium hover:text-primaryText"
                     >
                       Cancel
                     </button>
-                    <button 
-                      type="submit" 
+                    <button
+                      type="submit"
                       className="w-1/2 bg-sage text-appBg py-2 rounded-md text-xs font-medium hover:opacity-90 transition-opacity"
                     >
                       Verify
@@ -2505,7 +2662,7 @@
           )}
 
           {/* Floating Action Buttons */}
-          <button 
+          <button
             onClick={() => setShowCalendarModal(true)}
             className="fixed bottom-6 left-6 w-12 h-12 rounded-full bg-surface border border-borderMuted text-primaryText font-medium text-lg flex items-center justify-center shadow-lg hover:bg-borderMuted/40 transition-all z-40"
             title="Open Calendar Spending View"
@@ -2513,41 +2670,51 @@
             📅
           </button>
 
-          <button 
-            onClick={() => setShowComposer(!showComposer)}
+          <button
+            onClick={() => (showComposer ? setShowComposer(false) : openNewComposer())}
             className="fixed bottom-6 right-6 w-12 h-12 rounded-full bg-sage text-appBg font-bold text-xl flex items-center justify-center shadow-lg hover:opacity-90 transition-all z-40"
             title="Add entry"
           >
             {showComposer ? '✕' : '＋'}
           </button>
 
-          {/* Manual Entry Modal */}
+          {/* Manual Entry / Edit Modal */}
           {showComposer && (
-            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-xs flex items-end sm:items-center justify-center p-4 z-50">
+            <div className="fixed inset-0 bg-appBg/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-4 z-50">
               <div className="bg-surface border border-borderMuted p-6 rounded-lg w-full max-w-md">
                 <div className="flex justify-between items-center mb-5">
-                  <h3 className="text-sm font-medium text-primaryText">New Journal Entry</h3>
-                  <button onClick={() => setShowComposer(false)} className="text-secondaryText hover:text-primaryText text-xs">Close</button>
+                  <h3 className="text-sm font-medium text-primaryText">
+                    {editingTx ? 'Edit Journal Entry' : 'New Journal Entry'}
+                  </h3>
+                  <button
+                    onClick={() => { setShowComposer(false); setEditingTx(null); }}
+                    className="text-secondaryText hover:text-primaryText text-xs"
+                  >
+                    Close
+                  </button>
                 </div>
 
-                <form onSubmit={handleAddManual} className="space-y-4">
-                  <div className="grid grid-cols-2 gap-2 p-1 bg-appBg rounded-md border border-borderMuted">
-                    <button
-                      type="button"
-                      onClick={() => setManualType('EXPENSE')}
-                      className={`py-1.5 text-xs font-medium rounded transition-colors ${manualType === 'EXPENSE' ? 'bg-surface text-expenseColor' : 'text-secondaryText'}`}
-                    >Expense</button>
-                    <button
-                      type="button"
-                      onClick={() => setManualType('DEPOSIT')}
-                      className={`py-1.5 text-xs font-medium rounded transition-colors ${manualType === 'DEPOSIT' ? 'bg-surface text-incomeColor' : 'text-secondaryText'}`}
-                    >Deposit</button>
-                  </div>
+                <form onSubmit={handleSaveComposer} className="space-y-4">
+                  {!editingTx && (
+                    <div className="grid grid-cols-2 gap-2 p-1 bg-appBg rounded-md border border-borderMuted">
+                      <button
+                        type="button"
+                        onClick={() => setManualType('EXPENSE')}
+                        className={`py-1.5 text-xs font-medium rounded transition-colors ${manualType === 'EXPENSE' ? 'bg-surface text-expenseColor' : 'text-secondaryText'}`}
+                      >Expense</button>
+                      <button
+                        type="button"
+                        onClick={() => setManualType('DEPOSIT')}
+                        className={`py-1.5 text-xs font-medium rounded transition-colors ${manualType === 'DEPOSIT' ? 'bg-surface text-incomeColor' : 'text-secondaryText'}`}
+                      >Deposit</button>
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-[11px] text-secondaryText mb-1">Amount (₹)</label>
-                    <input 
-                      type="number" 
+                    <input
+                      type="number"
+                      step="0.01"
                       required
                       placeholder="0.00"
                       value={manualAmount}
@@ -2558,11 +2725,22 @@
 
                   <div>
                     <label className="block text-[11px] text-secondaryText mb-1">Note / Merchant</label>
-                    <input 
-                      type="text" 
+                    <input
+                      type="text"
                       placeholder="e.g. Coffee"
                       value={manualNote}
                       onChange={(e) => setManualNote(e.target.value)}
+                      className="w-full bg-appBg border border-borderMuted rounded-md px-3 py-2 text-sm text-primaryText focus:outline-none focus:border-sage"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] text-secondaryText mb-1">Date & Time</label>
+                    <input
+                      type="datetime-local"
+                      value={manualDate}
+                      onChange={(e) => setManualDate(e.target.value)}
+                      style={{ colorScheme: 'dark' }}
                       className="w-full bg-appBg border border-borderMuted rounded-md px-3 py-2 text-sm text-primaryText focus:outline-none focus:border-sage"
                     />
                   </div>
@@ -2582,11 +2760,11 @@
                     </div>
                   )}
 
-                  <button 
-                    type="submit" 
+                  <button
+                    type="submit"
                     className="w-full bg-sage text-appBg py-2.5 rounded-md text-xs font-medium mt-2 hover:opacity-90 transition-opacity"
                   >
-                    Save Entry
+                    {editingTx ? 'Save Changes' : 'Save Entry'}
                   </button>
                 </form>
               </div>
